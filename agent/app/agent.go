@@ -731,9 +731,6 @@ func (agent *ecsAgent) newDoctorWithHealthchecks(cluster, containerInstanceARN s
 		runtimeHealthCheck,
 	}
 
-	// register the MPS control daemon health check on MPS-capable instances
-	healthcheckList = agent.appendMpsDaemonHealthcheck(healthcheckList)
-
 	// Register the ACCELERATED_COMPUTE healthcheck only when GPU support is enabled
 	// and supported (false on non-linux, which skips it rather than emitting
 	// INSUFFICIENT_DATA).
@@ -741,6 +738,9 @@ func (agent *ecsAgent) newDoctorWithHealthchecks(cluster, containerInstanceARN s
 		gpuReader := agentgpu.NewDCGMMetricsReader("")
 		healthcheckList = append(healthcheckList, dockerdoctor.NewGPUHealthcheck(gpuReader))
 	}
+
+	// register the MPS control daemon health check on MPS-capable instances
+	healthcheckList = agent.appendMpsDaemonHealthcheck(healthcheckList)
 
 	// set up the doctor and return it
 	return doctor.NewDoctor(healthcheckList, cluster, containerInstanceARN)
