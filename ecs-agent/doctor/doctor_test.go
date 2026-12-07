@@ -210,3 +210,39 @@ func TestAllRight(t *testing.T) {
 		})
 	}
 }
+
+// TestMergedStatusChange covers how the doctor remembers when a shared type's merged
+// status started: the stored time is kept while the status repeats, replaced when it
+// changes, and kept per type.
+func TestMergedStatusChange(t *testing.T) {
+	boot := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(minutes int) time.Time { return boot.Add(time.Duration(minutes) * time.Minute) }
+	ac := ecstcs.InstanceHealthCheckTypeAcceleratedCompute
+	other := ecstcs.InstanceHealthCheckTypeEBSDaemon
+
+	newDoctor, err := NewDoctor(nil, "cluster", "container-instance")
+	assert.NoError(t, err)
+
+	steps := []struct {
+		name            string
+		healthcheckType string
+		status          string
+		latestChange    time.Time
+		want            time.Time
+	}{
+		{"first report stores the latest change", ac, "OK", at(0), at(0)},
+		{"a new status stores the latest change", ac, "IMPAIRED", at(5), at(5)},
+		{"the same status keeps the stored time", ac, "IMPAIRED", at(9), at(5)},
+		{"another type is tracked separately", other, "IMPAIRED", at(9), at(9)},
+		{"the first type is unaffected by the other", ac, "IMPAIRED", at(10), at(5)},
+		{"a changed status replaces the stored time", ac, "OK", at(11), at(11)},
+	}
+	for _, step := range steps {
+		got := newDoctor.MergedStatusChange(step.healthcheckType, step.status, step.latestChange)
+		assert.Equal(t, step.want, got, step.name)
+	}
+
+	// A zero-value Doctor works too.
+	var zero Doctor
+	assert.Equal(t, at(3), zero.MergedStatusChange(ac, "OK", at(3)))
+}

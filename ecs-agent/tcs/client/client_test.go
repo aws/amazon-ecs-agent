@@ -40,6 +40,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -86,6 +87,37 @@ func (tc *trueHealthcheck) GetStatusReason() string {
 	return ""
 }
 
+// typedHealthcheck is a healthcheck with a configurable type, status and reason, used to
+// exercise how checks that share a type are merged.
+type typedHealthcheck struct {
+	healthcheckType string
+	status          ecstcs.InstanceHealthCheckStatus
+	reason          string
+	updated         time.Time
+	// statusChange is when the status last changed; it defaults to updated.
+	statusChange time.Time
+}
+
+func (h *typedHealthcheck) RunCheck() ecstcs.InstanceHealthCheckStatus { return h.status }
+func (h *typedHealthcheck) SetHealthcheckStatus(status ecstcs.InstanceHealthCheckStatus, reason string) {
+}
+func (h *typedHealthcheck) GetHealthcheckType() string { return h.healthcheckType }
+func (h *typedHealthcheck) GetHealthcheckStatus() ecstcs.InstanceHealthCheckStatus {
+	return h.status
+}
+func (h *typedHealthcheck) GetLastHealthcheckStatus() ecstcs.InstanceHealthCheckStatus {
+	return h.status
+}
+func (h *typedHealthcheck) GetHealthcheckTime() time.Time { return h.updated }
+func (h *typedHealthcheck) GetStatusChangeTime() time.Time {
+	if !h.statusChange.IsZero() {
+		return h.statusChange
+	}
+	return h.updated
+}
+func (h *typedHealthcheck) GetLastHealthcheckTime() time.Time { return h.updated }
+func (h *typedHealthcheck) GetStatusReason() string           { return h.reason }
+
 type falseHealthcheck struct{}
 
 func (fc *falseHealthcheck) RunCheck() ecstcs.InstanceHealthCheckStatus {
@@ -94,7 +126,7 @@ func (fc *falseHealthcheck) RunCheck() ecstcs.InstanceHealthCheckStatus {
 func (fc *falseHealthcheck) SetHealthcheckStatus(status ecstcs.InstanceHealthCheckStatus, reason string) {
 }
 func (fc *falseHealthcheck) GetHealthcheckType() string {
-	return ecstcs.InstanceHealthCheckTypeAgent
+	return ecstcs.InstanceHealthCheckTypeEBSDaemon
 }
 func (fc *falseHealthcheck) GetHealthcheckStatus() ecstcs.InstanceHealthCheckStatus {
 	return ecstcs.InstanceHealthCheckStatusInitializing
@@ -878,7 +910,7 @@ func TestGetInstanceStatuses(t *testing.T) {
 			expectedResult: []*ecstcs.InstanceStatus{falseStatus},
 		},
 		{
-			name:           "mixed checks",
+			name:           "mixed checks of different types are all reported",
 			checks:         []doctor.Healthcheck{trueCheck, falseCheck},
 			expectedResult: []*ecstcs.InstanceStatus{trueStatus, falseStatus},
 		},
@@ -1051,4 +1083,201 @@ func TestInvalidFormatMessageOnChannel(t *testing.T) {
 
 	// verify no request was made from the two ill-formed message
 	conn.EXPECT().WriteMessage(gomock.Any(), gomock.Any()).Times(0)
+}
+
+// TestGetInstanceStatusesMergesChecksSharingAType covers how getInstanceStatuses
+// merges health checks that report the same type (for example the GPU and the MPS
+// daemon checks, which both report ACCELERATED_COMPUTE). The backend fails to apply
+// a message that carries one type twice, so exactly one status per type must be
+// produced: the worst status wins, ties keep the first registered check, and types
+// keep their first-registered order.
+func TestGetInstanceStatusesMergesChecksSharingAType(t *testing.T) {
+	older := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newer := older.Add(time.Minute)
+	ac := ecstcs.InstanceHealthCheckTypeAcceleratedCompute
+	runtime := ecstcs.InstanceHealthCheckTypeContainerRuntime
+	ebs := ecstcs.InstanceHealthCheckTypeEBSDaemon
+
+	ok := ecstcs.InstanceHealthCheckStatusOk
+	impaired := ecstcs.InstanceHealthCheckStatusImpaired
+	insufficient := ecstcs.InstanceHealthCheckStatusInsufficientData
+	initializing := ecstcs.InstanceHealthCheckStatusInitializing
+
+	// expected describes one entry of the result, in order.
+	type expected struct {
+		healthcheckType string
+		status          string
+		reason          string
+		updated         time.Time
+		// statusChange is the expected lastStatusChange; it defaults to updated.
+		statusChange time.Time
+	}
+
+	testcases := []struct {
+		name     string
+		checks   []*typedHealthcheck
+		expected []expected
+	}{
+		{
+			name:     "no checks produce no statuses",
+			checks:   nil,
+			expected: nil,
+		},
+		{
+			name: "checks of different types are reported unchanged and in order",
+			checks: []*typedHealthcheck{
+				{healthcheckType: runtime, status: ok, updated: older},
+				{healthcheckType: ebs, status: impaired, reason: "EBS daemon down", updated: newer},
+			},
+			expected: []expected{
+				{runtime, "OK", "", older, time.Time{}},
+				{ebs, "IMPAIRED", "EBS daemon down", newer, time.Time{}},
+			},
+		},
+		{
+			name: "IMPAIRED GPU wins over OK MPS and keeps its XID reason",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: ok, updated: older},
+				{healthcheckType: ac, status: impaired, reason: "XID_48", updated: newer},
+			},
+			expected: []expected{{ac, "IMPAIRED", "XID_48", newer, time.Time{}}},
+		},
+		{
+			name: "IMPAIRED MPS wins over OK GPU regardless of registration order",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: impaired, reason: "MPS daemon not serving", updated: older},
+				{healthcheckType: ac, status: ok, updated: newer},
+			},
+			// lastStatusChange is the latest change among the checks, not the winner's.
+			expected: []expected{{ac, "IMPAIRED", "MPS daemon not serving", older, newer}},
+		},
+		{
+			name: "INSUFFICIENT_DATA outranks OK",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: ok, updated: older},
+				{healthcheckType: ac, status: insufficient, updated: newer},
+			},
+			expected: []expected{{ac, "INSUFFICIENT_DATA", "", newer, time.Time{}}},
+		},
+		{
+			name: "IMPAIRED outranks INSUFFICIENT_DATA",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: insufficient, updated: older},
+				{healthcheckType: ac, status: impaired, reason: "XID_79", updated: newer},
+			},
+			expected: []expected{{ac, "IMPAIRED", "XID_79", newer, time.Time{}}},
+		},
+		{
+			name: "OK outranks INITIALIZING",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: initializing, updated: older},
+				{healthcheckType: ac, status: ok, updated: newer},
+			},
+			expected: []expected{{ac, "OK", "", newer, time.Time{}}},
+		},
+		{
+			name: "a tie keeps the first registered check",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: impaired, reason: "first", updated: older},
+				{healthcheckType: ac, status: impaired, reason: "second", updated: newer},
+			},
+			expected: []expected{{ac, "IMPAIRED", "first", older, newer}},
+		},
+		{
+			name: "merging one type keeps the other types and their order",
+			checks: []*typedHealthcheck{
+				{healthcheckType: runtime, status: ok, updated: older},
+				{healthcheckType: ac, status: ok, updated: older},
+				{healthcheckType: ac, status: impaired, reason: "XID_48", updated: newer},
+			},
+			expected: []expected{
+				{runtime, "OK", "", older, time.Time{}},
+				{ac, "IMPAIRED", "XID_48", newer, time.Time{}},
+			},
+		},
+		{
+			name: "a worse check replaces in place, keeping the type's position",
+			checks: []*typedHealthcheck{
+				{healthcheckType: ac, status: ok, updated: older},
+				{healthcheckType: runtime, status: ok, updated: older},
+				{healthcheckType: ac, status: impaired, reason: "XID_48", updated: newer},
+			},
+			expected: []expected{
+				{ac, "IMPAIRED", "XID_48", newer, time.Time{}},
+				{runtime, "OK", "", older, time.Time{}},
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks []doctor.Healthcheck
+			for _, c := range tc.checks {
+				checks = append(checks, c)
+			}
+			newDoctor, err := doctor.NewDoctor(checks, testCluster, testContainerInstance)
+			require.NoError(t, err)
+			cs := tcsClientServer{doctor: newDoctor}
+
+			statuses := cs.getInstanceStatuses()
+			require.Len(t, statuses, len(tc.expected))
+			for i, want := range tc.expected {
+				got := statuses[i]
+				assert.Equal(t, want.healthcheckType, aws.ToString(got.Type), "entry %d type", i)
+				assert.Equal(t, want.status, aws.ToString(got.Status), "entry %d status", i)
+				assert.Equal(t, want.reason, aws.ToString(got.StatusReason), "entry %d reason", i)
+				assert.Equal(t, want.updated, time.Time(*got.LastUpdated), "entry %d lastUpdated", i)
+				wantChange := want.statusChange
+				if wantChange.IsZero() {
+					wantChange = want.updated
+				}
+				assert.Equal(t, wantChange, time.Time(*got.LastStatusChange), "entry %d lastStatusChange", i)
+			}
+		})
+	}
+}
+
+// TestGetInstanceStatusesKeepsMergedStatusChange walks the sequence of a GPU host with
+// an XID and a stopped MPS daemon through getInstanceStatuses on the same client. For a
+// type shared by two checks, lastStatusChange must be when the merged status changed,
+// not the change time of whichever check currently wins.
+func TestGetInstanceStatusesKeepsMergedStatusChange(t *testing.T) {
+	ac := ecstcs.InstanceHealthCheckTypeAcceleratedCompute
+	boot := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(minutes int) time.Time { return boot.Add(time.Duration(minutes) * time.Minute) }
+
+	// MPS is registered before GPU, so it wins ties, as in newDoctorWithHealthchecks.
+	mps := &typedHealthcheck{healthcheckType: ac, status: ecstcs.InstanceHealthCheckStatusOk, updated: boot, statusChange: boot}
+	gpu := &typedHealthcheck{healthcheckType: ac, status: ecstcs.InstanceHealthCheckStatusOk, updated: boot, statusChange: boot}
+	newDoctor, err := doctor.NewDoctor([]doctor.Healthcheck{mps, gpu}, testCluster, testContainerInstance)
+	require.NoError(t, err)
+	cs := tcsClientServer{doctor: newDoctor}
+
+	set := func(check *typedHealthcheck, status ecstcs.InstanceHealthCheckStatus, minutes int) {
+		check.status = status
+		check.updated = at(minutes)
+		check.statusChange = at(minutes)
+	}
+
+	steps := []struct {
+		name       string
+		apply      func()
+		wantStatus string
+		wantChange time.Time
+	}{
+		{"both OK since boot", func() {}, "OK", boot},
+		{"GPU reports an XID", func() { set(gpu, ecstcs.InstanceHealthCheckStatusImpaired, 5) }, "IMPAIRED", at(5)},
+		{"MPS also impaired, merged status unchanged", func() { set(mps, ecstcs.InstanceHealthCheckStatusImpaired, 7) }, "IMPAIRED", at(5)},
+		{"MPS recovers, merged status unchanged", func() { set(mps, ecstcs.InstanceHealthCheckStatusOk, 9) }, "IMPAIRED", at(5)},
+		// A TCS reconnect creates a new client; the doctor, and what it remembers, stays.
+		{"TCS reconnects, merged status unchanged", func() { cs = tcsClientServer{doctor: newDoctor} }, "IMPAIRED", at(5)},
+		{"GPU recovers, merged status changes", func() { set(gpu, ecstcs.InstanceHealthCheckStatusOk, 11) }, "OK", at(11)},
+	}
+	for _, step := range steps {
+		step.apply()
+		statuses := cs.getInstanceStatuses()
+		require.Len(t, statuses, 1, step.name)
+		assert.Equal(t, step.wantStatus, aws.ToString(statuses[0].Status), step.name)
+		assert.Equal(t, step.wantChange, time.Time(*statuses[0].LastStatusChange), step.name)
+	}
 }
