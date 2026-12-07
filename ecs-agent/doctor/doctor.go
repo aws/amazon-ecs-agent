@@ -15,6 +15,7 @@ package doctor
 
 import (
 	"sync"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -34,6 +35,21 @@ type Doctor struct {
 	cluster              string
 	containerInstanceArn string
 	statusReported       bool
+
+	// mergedStatusByType remembers, for each type reported by more than one
+	// healthcheck, the merged status last reported and when it changed. It lives on
+	// the doctor, which outlives TCS connections, so a reconnect does not reset it.
+	// It has its own lock so publishing never waits for healthchecks that are running.
+	mergedStatusLock   sync.Mutex
+	mergedStatusByType map[string]mergedStatus
+}
+
+// mergedStatus is the merged status last reported for a type shared by several
+// healthchecks, and when it started: the latest status change among the type's
+// healthchecks at the time the merged status changed.
+type mergedStatus struct {
+	status       string
+	statusChange time.Time
 }
 
 // NewDoctor creates a new Doctor instance with the provided health checks.
@@ -116,6 +132,25 @@ func (doc *Doctor) GetHealthchecks() *[]Healthcheck {
 	healthcheckCopy := make([]Healthcheck, len(doc.healthchecks))
 	copy(healthcheckCopy, doc.healthchecks)
 	return &healthcheckCopy
+}
+
+// MergedStatusChange returns when the merged status of a type shared by several
+// healthchecks started. While status is the one reported last time for the type, the
+// stored time is kept. When status differs, or nothing was stored yet, latestChange
+// (the latest status change among the type's healthchecks) is stored and returned.
+func (doc *Doctor) MergedStatusChange(healthcheckType, status string, latestChange time.Time) time.Time {
+	doc.mergedStatusLock.Lock()
+	defer doc.mergedStatusLock.Unlock()
+
+	if doc.mergedStatusByType == nil {
+		doc.mergedStatusByType = make(map[string]mergedStatus)
+	}
+	merged, reported := doc.mergedStatusByType[healthcheckType]
+	if !reported || merged.status != status {
+		merged = mergedStatus{status: status, statusChange: latestChange}
+		doc.mergedStatusByType[healthcheckType] = merged
+	}
+	return merged.statusChange
 }
 
 func (doc *Doctor) allRight(checksResult []ecstcs.InstanceHealthCheckStatus) bool {

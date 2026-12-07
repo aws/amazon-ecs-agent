@@ -519,24 +519,92 @@ func (cs *tcsClientServer) createInstanceStatusMessageFromDoctor() (ecstcs.Insta
 	}, nil
 }
 
+// healthcheckStatusSeverity ranks statuses so that, when several healthchecks share a
+// type, the worst one is reported: IMPAIRED > INSUFFICIENT_DATA > OK > INITIALIZING.
+func healthcheckStatusSeverity(status ecstcs.InstanceHealthCheckStatus) int {
+	switch status {
+	case ecstcs.InstanceHealthCheckStatusImpaired:
+		return 3
+	case ecstcs.InstanceHealthCheckStatusInsufficientData:
+		return 2
+	case ecstcs.InstanceHealthCheckStatusOk:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // getInstanceStatuses returns a list of instance statuses converted from what
-// the doctor knows about the registered healthchecks
+// the doctor knows about the registered healthchecks.
+//
+// The backend keeps one health entry per type. TCS accepts a message that carries
+// the same type twice, but the backend then fails to apply it, so no type on the
+// instance is updated. Healthchecks sharing a type (for example the GPU and the
+// MPS daemon checks, which both report ACCELERATED_COMPUTE) are merged into a single
+// status: the worst status wins, and its status, reason and lastUpdated are reported;
+// lastStatusChange is when the merged status last changed (see setMergedStatusChange).
+// On a tie the check registered first wins, so the result is deterministic. Types are
+// returned in the order they were first registered.
 func (cs *tcsClientServer) getInstanceStatuses() []*ecstcs.InstanceStatus {
 	var instanceStatuses []*ecstcs.InstanceStatus
+	worstIndexByType := make(map[string]int)
+	worstSeverityByType := make(map[string]int)
+	checkCountByType := make(map[string]int)
+	latestChangeByType := make(map[string]time.Time)
 
 	for _, healthcheck := range *cs.doctor.GetHealthchecks() {
+		healthcheckType := healthcheck.GetHealthcheckType()
+		healthcheckStatus := healthcheck.GetHealthcheckStatus()
+
+		statusChange := healthcheck.GetStatusChangeTime()
+
+		checkCountByType[healthcheckType]++
+		if statusChange.After(latestChangeByType[healthcheckType]) {
+			latestChangeByType[healthcheckType] = statusChange
+		}
+
 		instanceStatus := &ecstcs.InstanceStatus{
-			LastStatusChange: (*utils.Timestamp)(aws.Time(healthcheck.GetStatusChangeTime())),
+			LastStatusChange: (*utils.Timestamp)(aws.Time(statusChange)),
 			LastUpdated:      (*utils.Timestamp)(aws.Time(healthcheck.GetLastHealthcheckTime())),
-			Status:           aws.String(healthcheck.GetHealthcheckStatus().String()),
-			Type:             aws.String(healthcheck.GetHealthcheckType()),
+			Status:           aws.String(healthcheckStatus.String()),
+			Type:             aws.String(healthcheckType),
 		}
 		if reason := healthcheck.GetStatusReason(); reason != "" {
 			instanceStatus.StatusReason = aws.String(reason)
 		}
-		instanceStatuses = append(instanceStatuses, instanceStatus)
+
+		severity := healthcheckStatusSeverity(healthcheckStatus)
+		index, seen := worstIndexByType[healthcheckType]
+		if !seen {
+			worstIndexByType[healthcheckType] = len(instanceStatuses)
+			worstSeverityByType[healthcheckType] = severity
+			instanceStatuses = append(instanceStatuses, instanceStatus)
+			continue
+		}
+		if severity > worstSeverityByType[healthcheckType] {
+			worstSeverityByType[healthcheckType] = severity
+			instanceStatuses[index] = instanceStatus
+		}
+	}
+
+	for _, instanceStatus := range instanceStatuses {
+		healthcheckType := aws.ToString(instanceStatus.Type)
+		if checkCountByType[healthcheckType] > 1 {
+			cs.setMergedStatusChange(instanceStatus, latestChangeByType[healthcheckType])
+		}
 	}
 	return instanceStatuses
+}
+
+// setMergedStatusChange sets LastStatusChange on the status reported for a type shared
+// by several healthchecks. The time moves only when the merged status differs from the
+// one reported last time (or none was reported yet); then it becomes latestChange, the
+// latest change time among the type's healthchecks. The doctor keeps what was reported,
+// so the time survives TCS reconnects, which create a new client.
+func (cs *tcsClientServer) setMergedStatusChange(instanceStatus *ecstcs.InstanceStatus, latestChange time.Time) {
+	statusChange := cs.doctor.MergedStatusChange(
+		aws.ToString(instanceStatus.Type), aws.ToString(instanceStatus.Status), latestChange)
+	instanceStatus.LastStatusChange = (*utils.Timestamp)(aws.Time(statusChange))
 }
 
 // Close closes the underlying connection.
