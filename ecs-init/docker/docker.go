@@ -425,8 +425,8 @@ func (c *client) LoadEnvVars() map[string]string {
 
 	// merge in user-supplied environment variables
 	for envKey, envValue := range c.loadUsrEnvVars() {
-		if val, ok := envVariables[envKey]; ok {
-			log.Debugf("Overriding instance config %s of value %s to %s", envKey, val, envValue)
+		if _, ok := envVariables[envKey]; ok {
+			log.Debugf("Overriding instance config %s with the value from %s", envKey, config.AgentConfigFile())
 		}
 		envVariables[envKey] = envValue
 	}
