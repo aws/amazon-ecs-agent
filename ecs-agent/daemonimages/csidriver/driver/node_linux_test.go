@@ -47,6 +47,10 @@ var (
 )
 
 func TestNodeStageVolume(t *testing.T) {
+	originalKernelRelease := kernelRelease
+	defer func() { kernelRelease = originalKernelRelease }()
+	kernelRelease = func() (string, error) { return "4.14.355-287.777.amzn2.x86_64", nil }
+
 	var (
 		targetPath     = "/test/path"
 		devicePath     = "/dev/fake"
@@ -423,6 +427,38 @@ func TestNodeStageVolume(t *testing.T) {
 			} else if err != nil {
 				t.Fatalf("Expect no error but got: %v", err)
 			}
+		})
+	}
+}
+
+// TestXfsFormatOptions checks the XFS format options at each kernel version
+// where a feature becomes supported.
+func TestXfsFormatOptions(t *testing.T) {
+	allOff := []string{"-m", "bigtime=0,inobtcount=0,reflink=0", "-i", "nrext64=0"}
+	testCases := []struct {
+		name       string
+		release    string
+		releaseErr error
+		options    []string
+	}{
+		{name: "3.10 has no reflink", release: "3.10.0", options: allOff},
+		{name: "4.15 marks reflink experimental", release: "4.15.0", options: allOff},
+		{name: "4.16 supports reflink", release: "4.16.0", options: []string{"-m", "bigtime=0,inobtcount=0", "-i", "nrext64=0"}},
+		{name: "5.9 has no bigtime or inobtcount", release: "5.9.16", options: []string{"-m", "bigtime=0,inobtcount=0", "-i", "nrext64=0"}},
+		{name: "5.10 supports bigtime and inobtcount", release: "5.10.0", options: []string{"-i", "nrext64=0"}},
+		{name: "5.18 has no nrext64", release: "5.18.19", options: []string{"-i", "nrext64=0"}},
+		{name: "5.19 supports every feature", release: "5.19.0"},
+		{name: "6.1 supports every feature", release: "6.1.192-240.417.amzn2023.x86_64"},
+		{name: "7.0 supports every feature", release: "7.0.0"},
+		{name: "unparsable release", release: "unknown", options: allOff},
+		{name: "read error", releaseErr: errors.New("read failed"), options: allOff},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			originalKernelRelease := kernelRelease
+			defer func() { kernelRelease = originalKernelRelease }()
+			kernelRelease = func() (string, error) { return tc.release, tc.releaseErr }
+			assert.Equal(t, tc.options, xfsFormatOptions())
 		})
 	}
 }

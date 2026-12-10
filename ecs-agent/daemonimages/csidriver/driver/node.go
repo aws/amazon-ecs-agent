@@ -230,11 +230,8 @@ func (d *nodeService) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		formatOptions = append(formatOptions, "-N", numInodes)
 	}
 
-	// This is needed as there's an issue with older kernel versions where newer features in xfsprogs are not available
-	// which is being used in the EBS CSI driver AL2023 image.
-	// Ref: https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/master/docs/faq.md#xfs-on-older-kernels-eg-amazon-linux-2
 	if fsType == FSTypeXfs {
-		formatOptions = append(formatOptions, "-m", "bigtime=0,inobtcount=0,reflink=0", "-i", "nrext64=0")
+		formatOptions = append(formatOptions, xfsFormatOptions()...)
 	}
 
 	err = d.mounter.FormatAndMountSensitiveWithFormatOptions(source, target, fsType, mountOptions, nil, formatOptions)
@@ -290,6 +287,83 @@ func newNodeService() nodeService {
 		deviceIdentifier: newNodeDeviceIdentifier(),
 		inFlight:         internal.NewInFlight(),
 	}
+}
+
+// xfsKernelFeature is an XFS feature that the xfsprogs in the driver image can
+// turn on, and the oldest kernel that supports it as a stable feature. On
+// kernels older than minMajor.minMinor, the driver turns the feature off by
+// passing "<name>=0" in the mkfs.xfs section given by flag.
+type xfsKernelFeature struct {
+	// name is the mkfs.xfs feature name, such as "reflink".
+	name string
+	// flag is the mkfs.xfs section the feature belongs to: "-m" for
+	// metadata features or "-i" for inode features.
+	flag string
+	// minMajor and minMinor are the oldest kernel version that supports the
+	// feature as a stable feature.
+	minMajor int
+	minMinor int
+}
+
+// xfsKernelFeatures lists XFS features and the kernel version in which support
+// for each one began. Kernels older than that version get the feature turned
+// off explicitly. The xfsprogs in the driver image turns these features on by
+// default, and older kernels either cannot mount volumes that use them or mark
+// them as experimental.
+// Ref: https://github.com/kubernetes-sigs/aws-ebs-csi-driver/blob/master/docs/faq.md#xfs-on-older-kernels-eg-amazon-linux-2
+var xfsKernelFeatures = []xfsKernelFeature{
+	// Ref: https://github.com/torvalds/linux/commit/29887a227131
+	{name: "bigtime", flag: "-m", minMajor: 5, minMinor: 10},
+	// Ref: https://github.com/torvalds/linux/commit/b896a39faa5a
+	{name: "inobtcount", flag: "-m", minMajor: 5, minMinor: 10},
+	// Ref: https://github.com/torvalds/linux/commit/1e369b0e199b
+	{name: "reflink", flag: "-m", minMajor: 4, minMinor: 16},
+	// Ref: https://github.com/torvalds/linux/commit/973ac0eb3a7d
+	{name: "nrext64", flag: "-i", minMajor: 5, minMinor: 19},
+}
+
+// xfsFormatOptions returns the XFS format options that turn off the features
+// the running kernel does not support. Kernels that support all of them get
+// no options, so that new volumes use the xfsprogs defaults. When the kernel
+// version cannot be read, all of them are turned off.
+func xfsFormatOptions() []string {
+	var major, minor int
+	release, err := kernelRelease()
+	if err == nil {
+		_, err = fmt.Sscanf(release, "%d.%d", &major, &minor)
+	}
+	if err != nil {
+		klog.InfoS("Could not read the kernel version, turning off newer XFS features", "release", release, "err", err)
+	}
+
+	var metadataOptions, inodeOptions []string
+	for _, feature := range xfsKernelFeatures {
+		if err == nil && (major > feature.minMajor || (major == feature.minMajor && minor >= feature.minMinor)) {
+			continue
+		}
+		if feature.flag == "-m" {
+			metadataOptions = append(metadataOptions, feature.name+"=0")
+		} else {
+			inodeOptions = append(inodeOptions, feature.name+"=0")
+		}
+	}
+
+	var options []string
+	if len(metadataOptions) > 0 {
+		options = append(options, "-m", strings.Join(metadataOptions, ","))
+	}
+	if len(inodeOptions) > 0 {
+		options = append(options, "-i", strings.Join(inodeOptions, ","))
+	}
+	klog.V(4).InfoS("XFS format options", "kernelRelease", release, "options", options)
+	return options
+}
+
+// kernelRelease returns the release of the kernel the driver runs on, such as
+// "6.1.192-240.417.amzn2023.x86_64".
+var kernelRelease = func() (string, error) {
+	release, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	return strings.TrimSpace(string(release)), err
 }
 
 func (d *nodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
