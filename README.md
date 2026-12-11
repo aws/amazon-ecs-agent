@@ -10,7 +10,9 @@ This repository comes with ECS-Init, which is a [systemd](https://systemd.io/) b
 ## Usage
 
 The best source of information on running this software is the
-[Amazon ECS documentation](http://docs.aws.amazon.com/AmazonECS/latest/developerguide/ECS_agent.html).
+[Amazon ECS documentation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-agent-install.html).
+
+ECS-Init (see the documentation above for installation) provides security hardening and many other features on top of the agent. Running the agent as a standalone container or process is not supported.
 
 ### On the Amazon Linux AMI
 
@@ -65,7 +67,7 @@ docker load < ecs-agent-v${AGENT_VERSION}.tar
 ### Build and run standalone (Linux)
 
 The Amazon ECS Container Agent may also be run outside of a Docker container as a Go binary. At this time, this is not recommended
-for production on Linux, but it can be useful for development or easier integration with your local Go tools.
+for production, but it can be useful for development or easier integration with your local Go tools.
 
 The following commands run the agent outside of Docker:
 
