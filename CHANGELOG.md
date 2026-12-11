@@ -1,15 +1,15 @@
 # Changelog
 
 # 1.108.4
-* Enhancement - Enhancement - Update to golang 1.26.11 [#5216](https://github.com/aws/amazon-ecs-agent/pull/5216)
-* Enhancement - Enhancement - Update ECS Exec SSM Agent version to 3.3.5828.0 [#5217](https://github.com/aws/amazon-ecs-agent/pull/5217)
+* Enhancement - Update to golang 1.26.11 [#5216](https://github.com/aws/amazon-ecs-agent/pull/5216)
+* Enhancement - Update ECS Exec SSM Agent version to 3.3.5828.0 [#5217](https://github.com/aws/amazon-ecs-agent/pull/5217)
 * Enhancement - Don't send a NONE event while a container start is in progress [#5208](https://github.com/aws/amazon-ecs-agent/pull/5208)
-* Enhancement - Enhancement - Update go.opentelemetry.io/otel/sdk to v1.47.0 [#5209](https://github.com/aws/amazon-ecs-agent/pull/5209)
+* Enhancement - Update go.opentelemetry.io/otel/sdk to v1.47.0 [#5209](https://github.com/aws/amazon-ecs-agent/pull/5209)
 * Enhancement - Bump up timeout for gateway neighbor resolve timeout [#5206](https://github.com/aws/amazon-ecs-agent/pull/5206)
 * Enhancement - Bump github.com/containernetworking/cni to 1.3.1 in /ecs-agent and /agent [#5205](https://github.com/aws/amazon-ecs-agent/pull/5205)
-* Enhancement - Enhancement - Bump github.com/klauspost/compress to v1.20.4 in /ecs-init [#5201](https://github.com/aws/amazon-ecs-agent/pull/5201)
+* Enhancement - Bump github.com/klauspost/compress to v1.20.4 in /ecs-init [#5201](https://github.com/aws/amazon-ecs-agent/pull/5201)
 * Enhancement - ebscsidriver: refuse to mount ext filesystems that still need journal recovery [#5202](https://github.com/aws/amazon-ecs-agent/pull/5202)
-* Bugfix - Bugfix - Fix tasks with a container named `service-connect` and no Service Connect configuration failing to start [#5211](https://github.com/aws/amazon-ecs-agent/pull/5211)
+* Bugfix - Fix tasks with a container named `service-connect` and no Service Connect configuration failing to start [#5211](https://github.com/aws/amazon-ecs-agent/pull/5211)
 
 # 1.108.3
 * Enhancement - Update golang.org/x/net to v0.62.0 [#5199](https://github.com/aws/amazon-ecs-agent/pull/5199)
