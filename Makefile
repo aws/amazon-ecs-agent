@@ -216,8 +216,9 @@ run-integ-tests: test-registry gremlin start-ebs-csi-driver container-health-che
 	ECS_LOGLEVEL=debug ${GOTEST} -tags integration -timeout=30m ./agent/... ./ecs-agent/...
 	$(MAKE) stop-ebs-csi-driver
 
-run-sudo-tests:
+run-sudo-tests: ebs-csi-driver-integ-image
 	sudo -E ${GOTEST} -tags sudo -timeout=10m ./agent/... ./ecs-agent/...
+	$(MAKE) ebs-csi-driver-integ-image-clean
 
 run-sudo-unit-tests:
 	sudo -E ${GOTEST} -tags 'sudo_unit' -timeout=60s ./agent/...
@@ -344,6 +345,16 @@ EBS_CSI_DRIVER_DIR=./ecs-agent/daemonimages/csidriver
 
 ebs-csi-driver:
 	$(MAKE) -C $(EBS_CSI_DRIVER_DIR) $(MFLAGS) bin/ebs-csi-driver
+
+EBS_CSI_DRIVER_INTEG_IMAGE=ebs-csi-driver:integ-test
+
+# Builds the EBS CSI driver image, which the sudo tests run to stage volumes.
+.PHONY: ebs-csi-driver-integ-image ebs-csi-driver-integ-image-clean
+ebs-csi-driver-integ-image:
+	$(MAKE) -C $(EBS_CSI_DRIVER_DIR) $(MFLAGS) image IMAGE_REF=$(EBS_CSI_DRIVER_INTEG_IMAGE)
+
+ebs-csi-driver-integ-image-clean:
+	-docker rmi -f $(EBS_CSI_DRIVER_INTEG_IMAGE)
 
 # This is used to build the EBS CSI driver tar files during ECS Init RPM builds via CodeBuild
 ebs-csi-driver-codebuild:
@@ -568,4 +579,5 @@ clean-all: clean
 	-$(MAKE) -C misc/exec-command-agent-test $(MFLAGS) clean
 	-$(MAKE) -C misc/gremlin $(MFLAGS) clean
 	-$(MAKE) -C misc/image-cleanup-test-images $(MFLAGS) clean
+	-$(MAKE) ebs-csi-driver-integ-image-clean
 	-$(MAKE) -C misc/container-health $(MFLAGS) clean
