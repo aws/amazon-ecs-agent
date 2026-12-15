@@ -33,6 +33,9 @@ const (
 
 	// requestTypeContainerEnv is the request type identifier for logging.
 	requestTypeContainerEnv = "container env"
+
+	// requestTypeSecretOptions is the request type identifier for logging.
+	requestTypeSecretOptions = "secret options"
 )
 
 // SplunkTokenPath specifies the relative URI path for serving Splunk tokens.
@@ -44,6 +47,10 @@ var SplunkTokenPath = "/v2/splunk-token/" + utils.ConstructMuxVar(secretIDMuxNam
 // environment variables.
 var ContainerEnvPath = "/v2/container-env/" + utils.ConstructMuxVar(secretIDMuxName, utils.AnythingRegEx)
 
+// SecretOptionsPath specifies the relative URI path for serving a container's
+// secret options, such as log options that come from secretOptions.
+var SecretOptionsPath = "/v2/secret-options/" + utils.ConstructMuxVar(secretIDMuxName, utils.AnythingRegEx)
+
 // SplunkTokenResponse is the JSON response body for the splunk token endpoint.
 type SplunkTokenResponse struct {
 	Token string `json:"token"`
@@ -52,6 +59,11 @@ type SplunkTokenResponse struct {
 // ContainerEnvResponse is the JSON response body for the container env endpoint.
 type ContainerEnvResponse struct {
 	Env map[string]string `json:"env"`
+}
+
+// SecretOptionsResponse is the JSON response body for the secret options endpoint.
+type SecretOptionsResponse struct {
+	Options map[string]string `json:"options"`
 }
 
 // SplunkTokenHandler returns an HTTP handler that serves Splunk tokens from the
@@ -125,5 +137,46 @@ func ContainerEnvHandler(store secrets.ContainerEnvStore) func(http.ResponseWrit
 			"requestType": requestTypeContainerEnv,
 		})
 		utils.WriteJSONResponse(w, http.StatusOK, ContainerEnvResponse{Env: env}, requestTypeContainerEnv)
+	}
+}
+
+// SecretOptionsHandler returns an HTTP handler that serves a container's secret
+// options from the provided store, so that processes started for the container,
+// such as the shim-logger, can fetch the values over HTTP instead of receiving
+// them as command-line arguments. A missing store entry returns 404. Option
+// values are never logged.
+func SecretOptionsHandler(store secrets.ContainerEnvStore) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		secretID := mux.Vars(r)[secretIDMuxName]
+		if secretID == "" {
+			logger.Error("Empty secret ID in secret options request", logger.Fields{
+				"requestType": requestTypeSecretOptions,
+			})
+			utils.WriteJSONResponse(w, http.StatusBadRequest, utils.ErrorMessage{
+				Code:    "BadRequest",
+				Message: "secret ID is empty or malformed",
+			}, requestTypeSecretOptions)
+			return
+		}
+
+		options, ok := store.Get(secretID)
+		if !ok {
+			logger.Warn("Secret options not found", logger.Fields{
+				"secretID":    secretID,
+				"requestType": requestTypeSecretOptions,
+			})
+			utils.WriteJSONResponse(w, http.StatusNotFound, utils.ErrorMessage{
+				Code:    "NotFound",
+				Message: fmt.Sprintf("no secret found for secret ID: %s", secretID),
+			}, requestTypeSecretOptions)
+			return
+		}
+
+		logger.Info("Successfully served secret options", logger.Fields{
+			"secretID":    secretID,
+			"optionCount": len(options),
+			"requestType": requestTypeSecretOptions,
+		})
+		utils.WriteJSONResponse(w, http.StatusOK, SecretOptionsResponse{Options: options}, requestTypeSecretOptions)
 	}
 }
