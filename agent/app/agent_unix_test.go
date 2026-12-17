@@ -667,11 +667,22 @@ func TestDoStartGPUManagerHappyPath(t *testing.T) {
 	mockGPUManager.EXPECT().GetMpsControlBinaryPresent().Return(false).AnyTimes()
 	mockGPUManager.EXPECT().GetMpsServiceEnabled().Return(false).AnyTimes()
 	mockGPUManager.EXPECT().GetHasVGPU().Return(false).AnyTimes()
+	// DcgmEnabled gates the GPU health check when the doctor is built. It must only be read
+	// after Initialize has loaded it from the GPU info file; true also exercises registering
+	// the check through doStart.
+	gpuManagerInitialized := false
+	mockGPUManager.EXPECT().GetDcgmEnabled().DoAndReturn(func() bool {
+		assert.True(t, gpuManagerInitialized, "GetDcgmEnabled was read before GPUManager.Initialize")
+		return true
+	}).MinTimes(1)
 	mockGPUManager.EXPECT().GetGPUIDsUnsafe().Return([]string{}).AnyTimes()
 	mockGPUManager.EXPECT().GetGPUMemoryMiBUnsafe().Return(map[string]uint64{}).AnyTimes()
 
 	gomock.InOrder(
-		mockGPUManager.EXPECT().Initialize().Return(nil),
+		mockGPUManager.EXPECT().Initialize().DoAndReturn(func() error {
+			gpuManagerInitialized = true
+			return nil
+		}),
 		mockCredentialsProvider.EXPECT().Retrieve(gomock.Any()).Return(aws.Credentials{}, nil),
 		mockMobyPlugins.EXPECT().Scan().Return([]string{}, nil),
 		dockerClient.EXPECT().ListPluginsWithFilters(gomock.Any(), gomock.Any(), gomock.Any(),

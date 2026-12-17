@@ -53,6 +53,10 @@ type NvidiaGPUManager struct {
 	MpsControlBinaryPresent bool `json:"MpsControlBinaryPresent"`
 	MpsServiceEnabled       bool `json:"MpsServiceEnabled"`
 	HasVGPU                 bool `json:"HasVGPU"`
+	// DcgmEnabled is true when both the DCGM host engine and dcgm-init are installed and
+	// dcgm-init.service is set to start on boot. It does not check that dcgm-init is running.
+	// The agent reads it from the saved JSON to decide whether to register the GPU health check.
+	DcgmEnabled bool `json:"DcgmEnabled"`
 }
 
 const (
@@ -68,6 +72,12 @@ const (
 	bytesPerMiB = 1024 * 1024
 	// mpsControlBinaryPath is where the NVIDIA MPS control daemon binary lives on the GPU AMI.
 	mpsControlBinaryPath = "/usr/bin/nvidia-cuda-mps-control"
+	// nvHostengineBinary is the DCGM host engine, installed by the DCGM package.
+	nvHostengineBinary = "/usr/bin/nv-hostengine"
+	// dcgmInitBinary writes the shared GPU metrics file.
+	dcgmInitBinary = "/usr/libexec/dcgm-init"
+	// dcgmInitServiceName is the systemd unit that runs dcgm-init.
+	dcgmInitServiceName = "dcgm-init.service"
 	// mpsServiceName is the systemd unit that runs the MPS control daemon.
 	mpsServiceName = "nvidia-mps.service"
 	// nvidiaEULAAgreementInfo is the EULA agreement that we want to show to the customers when using
@@ -117,6 +127,7 @@ func (n *NvidiaGPUManager) Setup() error {
 	// HasVGPU is set per-device inside GetGPUDeviceIDs above.
 	n.MpsControlBinaryPresent = detectMpsControlBinary()
 	n.MpsServiceEnabled = detectMpsServiceEnabled()
+	n.DcgmEnabled = detectDcgm()
 	err = n.SaveGPUState()
 	if err != nil {
 		return errors.Wrapf(err, "setup failed")
@@ -270,6 +281,31 @@ func GetDeviceCount() (int, error) {
 var statFile = os.Stat
 var execCommand = exec.Command
 
+// detectDcgm reports whether both the DCGM host engine and dcgm-init are installed and
+// dcgm-init.service is enabled to start on boot, which is what gets dcgm-init writing the GPU
+// metrics file the agent's GPU health check reads. It checks the unit is enabled, not that
+// dcgm-init is running. The decision is logged at Info, once per ecs-init start.
+func detectDcgm() bool {
+	installed := func(path string) bool {
+		_, err := statFile(path)
+		return err == nil
+	}
+	hostengine, dcgmInit := installed(nvHostengineBinary), installed(dcgmInitBinary)
+	if !hostengine || !dcgmInit {
+		seelog.Infof("DCGM not usable for GPU health: %s installed=%t, %s installed=%t",
+			nvHostengineBinary, hostengine, dcgmInitBinary, dcgmInit)
+		return false
+	}
+	if enabled, state := isServiceEnabled(dcgmInitServiceName); !enabled {
+		seelog.Infof("DCGM not usable for GPU health: %s and %s are installed but %s is not enabled (systemctl is-enabled: %q)",
+			nvHostengineBinary, dcgmInitBinary, dcgmInitServiceName, state)
+		return false
+	}
+	seelog.Infof("DCGM usable for GPU health: %s and %s are installed and %s is enabled",
+		nvHostengineBinary, dcgmInitBinary, dcgmInitServiceName)
+	return true
+}
+
 // detectMpsControlBinary reports whether the MPS control daemon binary is installed.
 func detectMpsControlBinary() bool {
 	_, err := statFile(mpsControlBinaryPath)
@@ -280,12 +316,23 @@ func detectMpsControlBinary() bool {
 // systemctl is-enabled exits non-zero for a known-but-disabled unit while still printing
 // its state, so we key off the printed word rather than the exit code.
 func detectMpsServiceEnabled() bool {
-	out, err := execCommand("systemctl", "is-enabled", mpsServiceName).Output()
-	state := strings.TrimSpace(string(out))
+	enabled, _ := isServiceEnabled(mpsServiceName)
+	return enabled
+}
+
+// isServiceEnabled reports whether a systemd unit is enabled to start on boot, along with the
+// state systemctl printed (empty if it printed nothing), for logging.
+func isServiceEnabled(unit string) (enabled bool, state string) {
+	// unit is always one of this package's service-name constants (mpsServiceName,
+	// dcgmInitServiceName), and exec runs systemctl directly (no shell), so there is no
+	// injection surface.
+	// nosemgrep: command-injection-exec-variable
+	out, err := execCommand("systemctl", "is-enabled", unit).Output()
+	state = strings.TrimSpace(string(out))
 	if err != nil {
-		seelog.Debugf("Checking nvidia-mps.service enablement: 'systemctl is-enabled %s' returned state %q, err: %v", mpsServiceName, state, err)
+		seelog.Debugf("Checking %s enablement: 'systemctl is-enabled %s' returned state %q, err: %v", unit, unit, state, err)
 	}
-	return state == "enabled" || state == "enabled-runtime"
+	return state == "enabled" || state == "enabled-runtime", state
 }
 
 // detectVGPU reports whether a device is running as an NVIDIA vGPU slice. It fails open:

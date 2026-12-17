@@ -65,6 +65,31 @@ func TestNvidiaGPUManagerInitialize(t *testing.T) {
 	assert.False(t, nvidiaGPUManager.GetHasVGPU())
 }
 
+func TestNvidiaGPUManagerInitializeDcgmEnabled(t *testing.T) {
+	cases := []struct {
+		name string
+		json string
+		want bool
+	}{
+		{"true", `{"DriverVersion":"396.44","GPUIDs":["id1"],"DcgmEnabled":true}`, true},
+		{"false", `{"DriverVersion":"396.44","GPUIDs":["id1"],"DcgmEnabled":false}`, false},
+		{"missing (older ecs-init)", `{"DriverVersion":"396.44","GPUIDs":["id1"]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			GPUInfoFileExists = func() bool { return true }
+			GetGPUInfoJSON = func() ([]byte, error) { return []byte(tc.json), nil }
+			defer func() {
+				GPUInfoFileExists = CheckForGPUInfoFile
+				GetGPUInfoJSON = GetGPUInfo
+			}()
+			m := NewNvidiaGPUManager()
+			assert.NoError(t, m.Initialize())
+			assert.Equal(t, tc.want, m.GetDcgmEnabled())
+		})
+	}
+}
+
 func TestNvidiaGPUManagerError(t *testing.T) {
 	nvidiaGPUManager := NewNvidiaGPUManager()
 	GPUInfoFileExists = func() bool {
