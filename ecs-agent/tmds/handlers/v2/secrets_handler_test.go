@@ -292,3 +292,107 @@ func TestSplunkTokenHandler_ErrorResponseContainsSecretID(t *testing.T) {
 	assert.True(t, strings.Contains(errResp.Message, testSecretID),
 		"error message should contain the secret ID")
 }
+
+func TestSecretOptionsHandler(t *testing.T) {
+	t.Parallel()
+
+	testOptions := map[string]string{
+		"awslogs-multiline-pattern": "secret-value",
+	}
+
+	testCases := []struct {
+		name               string
+		secretID           string
+		setupMock          func(*mock_secrets.MockContainerEnvStore)
+		expectedStatusCode int
+		expectedCode       string
+		expectedOptions    map[string]string
+	}{
+		{
+			name:     "returns 200 with valid stored options",
+			secretID: testSecretID,
+			setupMock: func(store *mock_secrets.MockContainerEnvStore) {
+				store.EXPECT().Get(testSecretID).Return(testOptions, true)
+			},
+			expectedStatusCode: http.StatusOK,
+			expectedOptions:    testOptions,
+		},
+		{
+			name:     "returns 404 when options not found",
+			secretID: testSecretID,
+			setupMock: func(store *mock_secrets.MockContainerEnvStore) {
+				store.EXPECT().Get(testSecretID).Return(nil, false)
+			},
+			expectedStatusCode: http.StatusNotFound,
+			expectedCode:       "NotFound",
+		},
+		{
+			name:               "returns 400 for empty secret ID",
+			secretID:           "",
+			setupMock:          func(store *mock_secrets.MockContainerEnvStore) {},
+			expectedStatusCode: http.StatusBadRequest,
+			expectedCode:       "BadRequest",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockStore := mock_secrets.NewMockContainerEnvStore(ctrl)
+			tc.setupMock(mockStore)
+
+			router := mux.NewRouter()
+			router.HandleFunc(SecretOptionsPath, SecretOptionsHandler(mockStore))
+
+			req, err := http.NewRequest("GET", "/v2/secret-options/"+tc.secretID, nil)
+			require.NoError(t, err)
+
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+
+			assert.Equal(t, tc.expectedStatusCode, recorder.Code)
+			assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+
+			if tc.expectedStatusCode == http.StatusOK {
+				var resp SecretOptionsResponse
+				err = json.Unmarshal(recorder.Body.Bytes(), &resp)
+				require.NoError(t, err)
+				assert.Equal(t, tc.expectedOptions, resp.Options)
+			} else {
+				var errResp utils.ErrorMessage
+				err = json.Unmarshal(recorder.Body.Bytes(), &errResp)
+				require.NoError(t, err)
+				assert.Equal(t, tc.expectedCode, errResp.Code)
+				assert.NotEmpty(t, errResp.Message)
+			}
+		})
+	}
+}
+
+func TestSecretOptionsHandler_ResponseBodyJSONStructure(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	testOptions := map[string]string{"awslogs-multiline-pattern": "secret-value"}
+	mockStore := mock_secrets.NewMockContainerEnvStore(ctrl)
+	mockStore.EXPECT().Get(testSecretID).Return(testOptions, true)
+
+	router := mux.NewRouter()
+	router.HandleFunc(SecretOptionsPath, SecretOptionsHandler(mockStore))
+
+	req, err := http.NewRequest("GET", "/v2/secret-options/"+testSecretID, nil)
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	expectedJSON, _ := json.Marshal(SecretOptionsResponse{Options: testOptions})
+	assert.Equal(t, string(expectedJSON), recorder.Body.String())
+}
