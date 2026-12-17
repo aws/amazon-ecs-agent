@@ -41,6 +41,7 @@ type GPUManager interface {
 	GetMpsControlBinaryPresent() bool
 	GetMpsServiceEnabled() bool
 	GetHasVGPU() bool
+	GetDcgmEnabled() bool
 }
 
 // NvidiaGPUManager is used as a wrapper for NVML APIs and implements GPUManager
@@ -53,6 +54,7 @@ type NvidiaGPUManager struct {
 	MpsControlBinaryPresent bool                   `json:"MpsControlBinaryPresent"`
 	MpsServiceEnabled       bool                   `json:"MpsServiceEnabled"`
 	HasVGPU                 bool                   `json:"HasVGPU"`
+	DcgmEnabled             bool                   `json:"DcgmEnabled"`
 	lock                    sync.RWMutex
 }
 
@@ -92,6 +94,7 @@ func (n *NvidiaGPUManager) Initialize() error {
 		n.MpsControlBinaryPresent = nvidiaGPUInfo.GetMpsControlBinaryPresent()
 		n.MpsServiceEnabled = nvidiaGPUInfo.GetMpsServiceEnabled()
 		n.HasVGPU = nvidiaGPUInfo.GetHasVGPU()
+		n.DcgmEnabled = nvidiaGPUInfo.GetDcgmEnabled()
 	} else {
 		seelog.Error("Config for GPU support is enabled, but GPU information is not found; continuing without it")
 	}
@@ -205,4 +208,12 @@ func (n *NvidiaGPUManager) GetHasVGPU() bool {
 	n.lock.RLock()
 	defer n.lock.RUnlock()
 	return n.HasVGPU
+}
+
+// GetDcgmEnabled reports whether ecs-init found the DCGM host engine and dcgm-init installed on the
+// host with dcgm-init.service set to start on boot.
+func (n *NvidiaGPUManager) GetDcgmEnabled() bool {
+	n.lock.RLock()
+	defer n.lock.RUnlock()
+	return n.DcgmEnabled
 }

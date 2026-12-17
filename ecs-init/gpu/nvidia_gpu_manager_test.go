@@ -14,6 +14,8 @@
 package gpu
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +25,7 @@ import (
 	mock_gpu "github.com/aws/amazon-ecs-agent/ecs-init/gpu/mocks"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/cihub/seelog"
 	"github.com/golang/mock/gomock"
 	_ "github.com/golang/mock/mockgen/model"
 	"github.com/stretchr/testify/assert"
@@ -296,7 +299,7 @@ func TestSetupNoGPU(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestGPUSetupSuccessful(t *testing.T) {
+func runGPUSetup(t *testing.T, stat func(string) (os.FileInfo, error), serviceState string) (*NvidiaGPUManager, []byte) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -355,7 +358,9 @@ func TestGPUSetupSuccessful(t *testing.T) {
 		return mockDevice2, nvml.SUCCESS
 	}
 
-	WriteContentToFile = func(string, []byte, os.FileMode) error {
+	var savedJSON []byte
+	WriteContentToFile = func(_ string, data []byte, _ os.FileMode) error {
+		savedJSON = data
 		return nil
 	}
 
@@ -363,10 +368,10 @@ func TestGPUSetupSuccessful(t *testing.T) {
 		return nil
 	}
 
-	// Stub the host probes so Setup records deterministic MPS facts.
+	// Stub the host probes so Setup records deterministic MPS and DCGM facts.
 	oldStatFile := statFile
-	statFile = func(string) (os.FileInfo, error) { return nil, nil } // binary present
-	restoreExec := stubExec("enabled\n")                             // service enabled
+	statFile = stat
+	restoreExec := stubExec(serviceState)
 
 	defer func() {
 		MatchFilePattern = FilePatternMatch
@@ -383,14 +388,62 @@ func TestGPUSetupSuccessful(t *testing.T) {
 
 	err := nvidiaGPUManager.Setup()
 	assert.NoError(t, err)
-	assert.Equal(t, driverVersion, nvidiaGPUManager.(*NvidiaGPUManager).DriverVersion)
-	assert.Equal(t, []string{"gpu-0123", "gpu-1234"}, nvidiaGPUManager.(*NvidiaGPUManager).GPUIDs)
+	return nvidiaGPUManager.(*NvidiaGPUManager), savedJSON
+}
+
+func TestGPUSetupSuccessful(t *testing.T) {
+	driverVersion := "396.44"
+	manager, savedJSON := runGPUSetup(t, func(string) (os.FileInfo, error) { return nil, nil }, "enabled\n")
+	assert.Equal(t, driverVersion, manager.DriverVersion)
+	assert.Equal(t, []string{"gpu-0123", "gpu-1234"}, manager.GPUIDs)
 	// Setup must record per-GPU usable memory (v2 Total - Reserved) per UUID.
-	assert.Equal(t, map[string]uint64{"gpu-0123": 15872, "gpu-1234": 15872}, nvidiaGPUManager.(*NvidiaGPUManager).GPUMemoryMiB)
+	assert.Equal(t, map[string]uint64{"gpu-0123": 15872, "gpu-1234": 15872}, manager.GPUMemoryMiB)
 	// Setup must persist the MPS gating facts gathered from the host and devices.
-	assert.True(t, nvidiaGPUManager.(*NvidiaGPUManager).MpsControlBinaryPresent)
-	assert.True(t, nvidiaGPUManager.(*NvidiaGPUManager).MpsServiceEnabled)
-	assert.False(t, nvidiaGPUManager.(*NvidiaGPUManager).HasVGPU)
+	assert.True(t, manager.MpsControlBinaryPresent)
+	assert.True(t, manager.MpsServiceEnabled)
+	assert.False(t, manager.HasVGPU)
+	// Setup must persist whether DCGM and dcgm-init are installed (statFile reports both present).
+	assert.True(t, manager.DcgmEnabled)
+	assert.Contains(t, string(savedJSON), `"DcgmEnabled":true`)
+}
+
+func TestGPUSetupRecordsDcgmFact(t *testing.T) {
+	cases := []struct {
+		name         string
+		hostengine   bool
+		dcgmInit     bool
+		serviceState string // what `systemctl is-enabled` prints
+		want         bool
+	}{
+		{"both installed and enabled", true, true, "enabled\n", true},
+		{"both installed, service disabled", true, true, "disabled\n", false},
+		{"nv-hostengine only", true, false, "enabled\n", false},
+		{"dcgm-init only", false, true, "enabled\n", false},
+		{"neither installed", false, false, "enabled\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stat := func(path string) (os.FileInfo, error) {
+				switch {
+				case path == nvHostengineBinary && tc.hostengine,
+					path == dcgmInitBinary && tc.dcgmInit,
+					path != nvHostengineBinary && path != dcgmInitBinary:
+					return nil, nil
+				}
+				return nil, os.ErrNotExist
+			}
+			manager, savedJSON := runGPUSetup(t, stat, tc.serviceState)
+			assert.Equal(t, tc.want, manager.DcgmEnabled)
+
+			// Decode into a map: keys are matched case-sensitively here, unlike
+			// json.Unmarshal into a struct, so the exact key the agent expects is pinned.
+			var saved map[string]interface{}
+			assert.NoError(t, json.Unmarshal(savedJSON, &saved))
+			got, ok := saved["DcgmEnabled"]
+			assert.True(t, ok, `saved JSON must contain the key "DcgmEnabled": %s`, savedJSON)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // TestDetectGPUMemory covers the happy path plus the fail-open branches: a
@@ -523,6 +576,145 @@ func TestDetectMPSControlBinary(t *testing.T) {
 
 	statFile = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 	assert.False(t, detectMpsControlBinary(), "binary absent -> false")
+}
+
+func TestDcgmHostPaths(t *testing.T) {
+	assert.Equal(t, "/usr/bin/nv-hostengine", nvHostengineBinary)
+	assert.Equal(t, "/usr/libexec/dcgm-init", dcgmInitBinary)
+	assert.Equal(t, "dcgm-init.service", dcgmInitServiceName)
+}
+
+func TestDetectDcgm(t *testing.T) {
+	oldStatFile := statFile
+	defer func() { statFile = oldStatFile }()
+
+	cases := []struct {
+		name         string
+		hostengine   bool
+		dcgmInit     bool
+		serviceState string // what `systemctl is-enabled dcgm-init.service` prints
+		want         bool
+		wantsExec    bool // whether the service state is expected to be consulted
+	}{
+		{"installed and enabled", true, true, "enabled\n", true, true},
+		{"installed and enabled-runtime", true, true, "enabled-runtime\n", true, true},
+		{"installed but disabled", true, true, "disabled\n", false, true},
+		{"installed but masked", true, true, "masked\n", false, true},
+		{"installed, static unit", true, true, "static\n", false, true},
+		{"installed, unit not found (no output)", true, true, "", false, true},
+		{"nv-hostengine only", true, false, "enabled\n", false, false},
+		{"dcgm-init only", false, true, "enabled\n", false, false},
+		{"neither", false, false, "enabled\n", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statFile = func(path string) (os.FileInfo, error) {
+				switch path {
+				case nvHostengineBinary:
+					if tc.hostengine {
+						return nil, nil
+					}
+				case dcgmInitBinary:
+					if tc.dcgmInit {
+						return nil, nil
+					}
+				}
+				return nil, os.ErrNotExist
+			}
+			restore := stubExec(tc.serviceState)
+			defer restore()
+			stubbed := execCommand
+			var gotCommand []string
+			execCommand = func(name string, args ...string) *exec.Cmd {
+				gotCommand = append([]string{name}, args...)
+				return stubbed(name, args...)
+			}
+
+			assert.Equal(t, tc.want, detectDcgm())
+			if tc.wantsExec {
+				assert.Equal(t, []string{"systemctl", "is-enabled", "dcgm-init.service"}, gotCommand)
+			} else {
+				assert.Empty(t, gotCommand, "service state must not be queried when a binary is missing")
+			}
+		})
+	}
+}
+
+func TestDetectDcgmLogsDecision(t *testing.T) {
+	oldStatFile := statFile
+	oldLogger := seelog.Current
+	defer func() {
+		statFile = oldStatFile
+		seelog.ReplaceLogger(oldLogger)
+	}()
+
+	cases := []struct {
+		name         string
+		hostengine   bool
+		dcgmInit     bool
+		serviceState string
+		wantInLog    []string
+	}{
+		{"usable", true, true, "enabled\n", []string{"DCGM usable for GPU health"}},
+		{"dcgm-init missing", true, false, "enabled\n",
+			[]string{"DCGM not usable for GPU health", nvHostengineBinary + " installed=true", dcgmInitBinary + " installed=false"}},
+		{"nv-hostengine missing", false, true, "enabled\n",
+			[]string{"DCGM not usable for GPU health", nvHostengineBinary + " installed=false", dcgmInitBinary + " installed=true"}},
+		{"service disabled", true, true, "disabled\n",
+			[]string{"DCGM not usable for GPU health", "dcgm-init.service is not enabled", `systemctl is-enabled: "disabled"`}},
+		{"service masked", true, true, "masked\n",
+			[]string{"DCGM not usable for GPU health", `systemctl is-enabled: "masked"`}},
+		{"systemctl printed nothing", true, true, "",
+			[]string{"DCGM not usable for GPU health", `systemctl is-enabled: ""`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger, err := seelog.LoggerFromWriterWithMinLevelAndFormat(&buf, seelog.InfoLvl, "%LEVEL %Msg")
+			assert.NoError(t, err)
+			seelog.ReplaceLogger(logger)
+
+			statFile = func(path string) (os.FileInfo, error) {
+				if (path == nvHostengineBinary && tc.hostengine) || (path == dcgmInitBinary && tc.dcgmInit) {
+					return nil, nil
+				}
+				return nil, os.ErrNotExist
+			}
+			restore := stubExec(tc.serviceState)
+			defer restore()
+
+			detectDcgm()
+			logger.Flush()
+			for _, want := range tc.wantInLog {
+				assert.Contains(t, buf.String(), want)
+			}
+			assert.Contains(t, buf.String(), "INFO ", "the decision must be logged at Info")
+		})
+	}
+}
+
+func TestIsServiceEnabledReportsState(t *testing.T) {
+	cases := []struct {
+		out         string
+		wantEnabled bool
+		wantState   string
+	}{
+		{"enabled\n", true, "enabled"},
+		{"enabled-runtime\n", true, "enabled-runtime"},
+		{"disabled\n", false, "disabled"},
+		{"masked\n", false, "masked"},
+		{"static\n", false, "static"},
+		{"", false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.out, func(t *testing.T) {
+			restore := stubExec(tc.out)
+			defer restore()
+			enabled, state := isServiceEnabled("some.service")
+			assert.Equal(t, tc.wantEnabled, enabled)
+			assert.Equal(t, tc.wantState, state)
+		})
+	}
 }
 
 func TestDetectMpsServiceEnabled(t *testing.T) {

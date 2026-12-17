@@ -48,6 +48,20 @@ func (m *MockGPUManager) EXPECT() *MockGPUManagerMockRecorder {
 	return m.recorder
 }
 
+// GetDcgmEnabled mocks base method.
+func (m *MockGPUManager) GetDcgmEnabled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDcgmEnabled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// GetDcgmEnabled indicates an expected call of GetDcgmEnabled.
+func (mr *MockGPUManagerMockRecorder) GetDcgmEnabled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDcgmEnabled", reflect.TypeOf((*MockGPUManager)(nil).GetDcgmEnabled))
+}
+
 // GetDevices mocks base method.
 func (m *MockGPUManager) GetDevices() []types.PlatformDevice {
 	m.ctrl.T.Helper()

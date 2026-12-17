@@ -731,12 +731,15 @@ func (agent *ecsAgent) newDoctorWithHealthchecks(cluster, containerInstanceARN s
 		runtimeHealthCheck,
 	}
 
-	// Register the ACCELERATED_COMPUTE healthcheck only when GPU support is enabled
-	// and supported (false on non-linux, which skips it rather than emitting
-	// INSUFFICIENT_DATA).
-	if agent.cfg.GPUSupportEnabled && agentgpu.GPUHealthcheckSupported {
-		gpuReader := agentgpu.NewDCGMMetricsReader("")
-		healthcheckList = append(healthcheckList, dockerdoctor.NewGPUHealthcheck(gpuReader))
+	// Register the ACCELERATED_COMPUTE healthcheck only when GPU support is enabled and
+	// ecs-init found DCGM and dcgm-init installed, with dcgm-init.service enabled (linux only).
+	if agent.cfg.GPUSupportEnabled {
+		if agent.dcgmEnabled() {
+			gpuReader := agentgpu.NewDCGMMetricsReader("")
+			healthcheckList = append(healthcheckList, dockerdoctor.NewGPUHealthcheck(gpuReader))
+		} else {
+			seelog.Info("GPU health check not registered: ecs-init did not report DCGM as enabled")
+		}
 	}
 
 	// register the MPS control daemon health check on MPS-capable instances
