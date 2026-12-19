@@ -14,6 +14,7 @@
 package docker
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -23,9 +24,11 @@ import (
 
 	"github.com/aws/amazon-ecs-agent/ecs-init/config"
 	"github.com/aws/amazon-ecs-agent/ecs-init/gpu"
+	"github.com/cihub/seelog"
 	godocker "github.com/fsouza/go-dockerclient"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -747,6 +750,35 @@ func TestGetInstanceConfig(t *testing.T) {
 		envVariables[envVar] = struct{}{}
 	}
 	expectKey("ECS_ENABLE_GPU_SUPPORT=true", envVariables, t)
+}
+
+func TestLoadEnvVarsOverrideDoesNotLogValues(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	instanceEnvFile := "ECS_ENGINE_AUTH_DATA=invented-instance-auth-DO-NOT-USE\n"
+	userEnvFile := "ECS_ENGINE_AUTH_DATA=invented-user-auth-DO-NOT-USE\n"
+
+	mockFS := NewMockfileSystem(mockCtrl)
+	mockFS.EXPECT().ReadFile(config.InstanceConfigFile()).Return([]byte(instanceEnvFile), nil)
+	mockFS.EXPECT().ReadFile(config.AgentConfigFile()).Return([]byte(userEnvFile), nil)
+
+	var logOutput bytes.Buffer
+	testLogger, err := seelog.LoggerFromWriterWithMinLevel(&logOutput, seelog.DebugLvl)
+	require.NoError(t, err)
+	seelog.ReplaceLogger(testLogger)
+	defer seelog.ReplaceLogger(seelog.Disabled)
+
+	client := &client{
+		fs: mockFS,
+	}
+	envVarsFromFiles := client.LoadEnvVars()
+	seelog.Flush()
+
+	assert.Equal(t, "invented-user-auth-DO-NOT-USE", envVarsFromFiles["ECS_ENGINE_AUTH_DATA"])
+	assert.Contains(t, logOutput.String(), "ECS_ENGINE_AUTH_DATA")
+	assert.NotContains(t, logOutput.String(), "invented-instance-auth-DO-NOT-USE")
+	assert.NotContains(t, logOutput.String(), "invented-user-auth-DO-NOT-USE")
 }
 
 func TestGetNonGPUInstanceConfig(t *testing.T) {
