@@ -130,10 +130,69 @@ func TestSendsEventsInvalidParametersEventsRemoved(t *testing.T) {
 	handler.AddStateChangeEvent(taskEvent, client)
 
 	wg.Wait()
-	// Require the lock to wait for submitFirstEvent to be finished
-	handler.tasksToEvents[taskARN].lock.Lock()
-	assert.Equal(t, 0, handler.tasksToEvents[taskARN].events.Len())
-	handler.tasksToEvents[taskARN].lock.Unlock()
+	// The list is not locked during the call, so wait for submitFirstEvent to
+	// remove the event.
+	taskEvents := handler.tasksToEvents[taskARN]
+	assert.Eventually(t, func() bool {
+		taskEvents.lock.Lock()
+		defer taskEvents.lock.Unlock()
+		return taskEvents.events.Len() == 0
+	}, time.Second, time.Millisecond)
+}
+
+// TestAddStateChangeEventDuringSubmit tests that events are accepted while a
+// SubmitTaskStateChange call is in progress, also when one of them belongs to
+// the task of that call, and that the events of that task stay in order.
+func TestAddStateChangeEventDuringSubmit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	client := mock_ecs.NewMockECSClient(ctrl)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := NewTaskHandler(ctx, data.NewNoopClient(), dockerstate.NewTaskEngineState(), client)
+	defer cancel()
+
+	taskARNA := "taskarnA"
+	taskARNB := "taskarnB"
+
+	submitStarted := make(chan struct{})
+	finishSubmit := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	gomock.InOrder(
+		client.EXPECT().
+			SubmitTaskStateChange(taskChangeMatcher{taskARNA, apitaskstatus.TaskRunning}).
+			Do(func(ecs.TaskStateChange) {
+				close(submitStarted)
+				<-finishSubmit
+				wg.Done()
+			}),
+		client.EXPECT().
+			SubmitTaskStateChange(taskChangeMatcher{taskARNA, apitaskstatus.TaskStopped}).
+			Do(func(ecs.TaskStateChange) { wg.Done() }),
+	)
+	client.EXPECT().
+		SubmitTaskStateChange(taskChangeMatcher{taskARNB, apitaskstatus.TaskRunning}).
+		Do(func(ecs.TaskStateChange) { wg.Done() })
+
+	handler.AddStateChangeEvent(taskEvent(taskARNA), client)
+	<-submitStarted
+
+	eventsAdded := make(chan struct{})
+	go func() {
+		defer close(eventsAdded)
+		handler.AddStateChangeEvent(taskEventStopped(taskARNA), client)
+		handler.AddStateChangeEvent(taskEvent(taskARNB), client)
+	}()
+	select {
+	case <-eventsAdded:
+	case <-time.After(time.Second):
+		t.Error("Events are not accepted while a SubmitTaskStateChange call is in progress")
+	}
+
+	close(finishSubmit)
+	wg.Wait()
 }
 
 func TestSendsEventsConcurrentLimit(t *testing.T) {
@@ -345,6 +404,21 @@ func getTasksToEventsLen(handler *TaskHandler) int {
 	defer handler.lock.RUnlock()
 
 	return len(handler.tasksToEvents)
+}
+
+// taskChangeMatcher matches a task state change by task ARN and status.
+type taskChangeMatcher struct {
+	taskARN string
+	status  apitaskstatus.TaskStatus
+}
+
+func (m taskChangeMatcher) Matches(x interface{}) bool {
+	change, ok := x.(ecs.TaskStateChange)
+	return ok && change.TaskARN == m.taskARN && change.Status == m.status
+}
+
+func (m taskChangeMatcher) String() string {
+	return m.taskARN + " " + m.status.String()
 }
 
 func containerEvent(arn string) statechange.Event {
