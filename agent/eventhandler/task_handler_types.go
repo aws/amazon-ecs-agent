@@ -145,7 +145,8 @@ func (event *sendableEvent) setSent() {
 }
 
 // send tries to send an event, specified by 'eventToSubmit', of type
-// 'eventType' to ECS
+// 'eventType' to ECS. The caller must hold taskEvents.lock, which is released
+// while the call to ECS is in progress.
 func (event *sendableEvent) send(
 	sendStatusToECS sendStatusChangeToECS,
 	setChangeSent setStatusSent,
@@ -158,8 +159,15 @@ func (event *sendableEvent) send(
 
 	fields := event.toFields()
 	logger.Info("Sending state change to ECS", fields)
-	// Try submitting the change to ECS
-	if err := sendStatusToECS(client, event); err != nil {
+	// Try submitting the change to ECS. The client can spend hours on retries, so
+	// release the list lock, which the caller holds, during the call. Otherwise the
+	// next event of this task blocks the task handler for all tasks.
+	err := func() error {
+		taskEvents.lock.Unlock()
+		defer taskEvents.lock.Lock()
+		return sendStatusToECS(client, event)
+	}()
+	if err != nil {
 		fields[field.Error] = err
 		logger.Error("Unretriable error sending state change to ECS", fields)
 		return err
