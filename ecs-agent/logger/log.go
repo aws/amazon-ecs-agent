@@ -234,7 +234,12 @@ func setInstanceLevelDefault() string {
 	if logDriver := os.Getenv(LOG_DRIVER_ENV_VAR); logDriver != "" {
 		return DEFAULT_LOGLEVEL_WHEN_DRIVER_SET
 	}
-	if loglevel := os.Getenv(LOGLEVEL_ENV_VAR); loglevel != "" {
+	loglevel := strings.ToLower(os.Getenv(LOGLEVEL_ENV_VAR))
+	if parsedLevel, ok := logLevels[loglevel]; ok {
+		return parsedLevel
+	}
+	// "critical" and "off" are not in logLevels, but they also work for the instance level.
+	if getLevelList(loglevel) != "" {
 		return loglevel
 	}
 	return DEFAULT_LOGLEVEL
