@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"time"
 
+	apierrors "github.com/aws/amazon-ecs-agent/ecs-agent/api/errors"
 	"github.com/aws/amazon-ecs-agent/ecs-agent/logger"
 	"github.com/aws/amazon-ecs-agent/ecs-agent/logger/field"
 	"github.com/aws/amazon-ecs-agent/ecs-agent/utils/retry"
@@ -36,15 +37,39 @@ var (
 // GetStats invokes Appnet Agent's stats API to retrieve ServiceConnect stats in prometheus format. This function expects
 // an Appnet-Agent-hosted HTTP server listening on the UDS path passed in config.
 func (cl *AppNetAgentClient) GetStats(adminSocketPath string, statsRequest string) (map[string]*prometheus.MetricFamily, error) {
-	resp, err := cl.performAppnetRequest(http.MethodGet, adminSocketPath, statsRequest)
+	var stats map[string]*prometheus.MetricFamily
+	err := retry.RetryNWithBackoff(oneSecondBackoffNoJitter, 3, func() error {
+		resp, err := cl.performAppnetRequest(http.MethodGet, adminSocketPath, statsRequest)
+		if err != nil {
+			logger.Warn("Error invoking Appnet's GetStats", logger.Fields{
+				"adminSocketPath": adminSocketPath,
+				field.Error:       err,
+			})
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			err := errors.Errorf("received non-OK HTTP status %v from Service Connect stats endpoint", resp.StatusCode)
+			logger.Warn("Error invoking Appnet's GetStats", logger.Fields{
+				"adminSocketPath": adminSocketPath,
+				field.Error:       err,
+			})
+			// Retry only throttling (429) and server errors (5xx). Other statuses fail the same way on a retry.
+			isRetriable := resp.StatusCode == http.StatusTooManyRequests ||
+				resp.StatusCode >= http.StatusInternalServerError
+			return apierrors.NewRetriableError(apierrors.NewRetriable(isRetriable), err)
+		}
+		stats, err = parseServiceConnectStats(resp.Body)
+		if err != nil {
+			// A retry cannot parse this response again, so fail right away.
+			return apierrors.NewRetriableError(apierrors.NewRetriable(false), err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.Wrapf(err, "received non-OK HTTP status %v from Service Connect stats endpoint", resp.StatusCode)
-	}
-	return parseServiceConnectStats(resp.Body)
+	return stats, nil
 }
 
 // DrainInboundConnections invokes Appnet Agent's drain_listeners API which starts draining ServiceConnect inbound connections.
